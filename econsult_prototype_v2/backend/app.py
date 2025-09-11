@@ -8,6 +8,22 @@ import os, io, re, csv, json
 from joblib import load as joblib_load
 import yake
 from wordcloud import WordCloud
+import os, io, re, csv, json
+import nltk
+
+from joblib import load as joblib_load
+
+# -------------------- Load Intent Model --------------------
+INTENT_MODEL = None
+try:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    INTENT_PATH = os.path.join(BASE_DIR, "models", "intent_model.pkl")
+    INTENT_MODEL = joblib_load(INTENT_PATH)
+    print("✅ Loaded intent_model.pkl")
+except Exception as e:
+    print("⚠️ Could not load intent model:", e)
+
+
 
 # -------------------- Setup --------------------
 DB_URL = "sqlite:///./comments.db"
@@ -73,6 +89,20 @@ def simple_summarize(text: str, max_sentences: int = 2) -> str:
     import re as _re
     sentences = _re.split(r'(?<=[.!?])\s+', (text or "").strip())
     return " ".join(sentences[:max_sentences]) if sentences else text
+
+def classify_intent(text: str):
+    """
+    Returns (intent_label, max_probability) using the trained intent model.
+    Falls back safely if the model isn't loaded.
+    """
+    if INTENT_MODEL is None:
+        return "REQUEST_CLARIFICATION", 0.0  # safe default
+    pipe = INTENT_MODEL["pipeline"]
+    labels = INTENT_MODEL["labels"]
+    probs = pipe.predict_proba([text or ""])[0]
+    idx = int(probs.argmax())
+    return labels[idx], float(probs[idx])
+
 
 # --- Trained model only ---
 def classify_sentiment(text: str):
@@ -165,7 +195,7 @@ def analyze(db: Session = Depends(get_db)):
 
     texts = []
     for c in comments:
-        label, score = classify_sentiment(c.text)
+        label, score = classify_intent(c.text)
         summ = simple_summarize(c.text)
         kw = yake.KeywordExtractor(lan="en", n=1, top=5).extract_keywords(c.text or "")
         kw_json = json.dumps([k for k, s in kw])
@@ -181,14 +211,20 @@ def analyze(db: Session = Depends(get_db)):
 @app.get("/metrics")
 def metrics(db: Session = Depends(get_db)):
     preds = db.query(Prediction).all()
-    summary = {"positive":0, "neutral":0, "negative":0}
+    summary = {}
     by_clause = {}
+
     for p in preds:
-        summary[p.sentiment] += 1
-        by_clause.setdefault(p.clause, {"positive":0, "neutral":0, "negative":0, "count":0})
-        by_clause[p.clause][p.sentiment] += 1
+        lbl = p.sentiment or "UNKNOWN"
+        summary[lbl] = summary.get(lbl, 0) + 1
+
+        if p.clause not in by_clause:
+            by_clause[p.clause] = {"count": 0}
         by_clause[p.clause]["count"] += 1
+        by_clause[p.clause][lbl] = by_clause[p.clause].get(lbl, 0) + 1
+
     return {"overall": summary, "by_clause": by_clause, "total": len(preds)}
+
 
 @app.get("/comments")
 def list_comments(db: Session = Depends(get_db)):
@@ -318,6 +354,13 @@ def ui():
         .positive { background: var(--pos); }
         .neutral  { background: var(--neu); color:#0f172a; }
         .negative { background: var(--neg); }
+          /* new colors for our new sentiments */
+  .AGREE { background:#3B82F6; color:#0b1225; }               /* blue */
+  .DISAGREE { background:#EF4444; color:#0b1225; }             /* red */
+  .SUGGEST_CHANGE { background:#22C55E; color:#06240f; }       /* green */
+  .REQUEST_CLARIFICATION { background:#F59E0B; color:#0b1225;} /* orange */
+  .CLAUSE_FEEDBACK { background:#64748B; color:#ffffff; }      /* gray-blue */
+
         .row { display:flex; gap:10px; align-items:center; flex-wrap: wrap; }
         button { padding:10px 14px; border-radius: 10px; border:1px solid var(--border); background: #0b1225; color:#e5e7eb; cursor:pointer; box-shadow: 0 8px 20px rgba(0,0,0,.3), inset 0 1px 0 rgba(255,255,255,.06); }
         button:hover { transform: translateY(-1px); transition:.2s; border-color:#334155; }
@@ -369,6 +412,17 @@ def ui():
             <p class="muted">Overall distribution of Positive / Neutral / Negative comments.</p>
           </div>
         </div>
+
+        <div class="card">
+  <h2>Clause-wise Intent</h2>
+  <div class="row">
+    <label for="clauseSelect" class="muted">Select clause:</label>
+    <select id="clauseSelect" style="padding:8px;border-radius:8px;border:1px solid var(--border);background:#0b1225;color:#e5e7eb;"></select>
+  </div>
+  <canvas id="clausePie" width="420" height="320"></canvas>
+  <p class="muted">Shows Agree / Disagree / Suggest Change / Request Clarification / Clause Feedback for the selected clause.</p>
+</div>
+
 
         <div class="card">
           <h2>Overall Word Cloud</h2>
@@ -456,6 +510,7 @@ def ui():
           document.getElementById('wc').src = '/wordcloud?ts=' + Date.now();
           await loadMetrics();
           await loadComments();
+          await initClausePie(); 
         });
 
         document.getElementById('clearBtn').addEventListener('click', async ()=>{
@@ -471,69 +526,53 @@ def ui():
         });
 
         // ----- Data loaders -----
+
         async function loadMetrics(){
-          const r = await fetch('/metrics');
-          const js = await r.json();
+  const r = await fetch('/metrics');
+  const js = await r.json();
 
-          // Pie from overall counts
-          const overall = js.overall || {positive:0, neutral:0, negative:0};
-          const data = [overall.positive||0, overall.neutral||0, overall.negative||0];
+  // Dynamic: get all sentiment categories (like AGREE, DISAGREE, etc.)
+  const overall = js.overall || {};
+  const labels = Object.keys(overall);
+  const data = labels.map(k => overall[k] || 0);
 
-          const ctx = document.getElementById('pieChart').getContext('2d');
+  const ctx = document.getElementById('pieChart').getContext('2d');
 
-          // Make a subtle radial gradient per slice (for depth)
-          function makeGrad(c1, c2){
-            const g = ctx.createRadialGradient(160,120,10, 180,120,220);
-            g.addColorStop(0, c1);
-            g.addColorStop(1, c2);
-            return g;
+  if(window.__pieChartRef){ window.__pieChartRef.destroy(); }
+
+  window.__pieChartRef = new Chart(ctx, {
+    type: 'doughnut',
+    data: {
+      labels: labels,
+      datasets: [{
+        data: data,
+        backgroundColor: ['#3B82F6','#EF4444','#22C55E','#F59E0B','#64748B','#8B5CF6'],
+        borderColor: 'rgba(255,255,255,0.12)',
+        borderWidth: 2,
+        hoverOffset: 10
+      }]
+    },
+    options: {
+      cutout: '58%',
+      rotation: -0.6,
+      responsive: true,
+      plugins: {
+        legend: { position: 'bottom', labels: { color: '#e5e7eb', padding: 16 } },
+        tooltip: { callbacks: {
+          label: function(context){
+            const total = data.reduce((a,b)=>a+b,0) || 1;
+            const val = context.parsed || 0;
+            const pct = ((val/total)*100).toFixed(1);
+            return ` ${context.label}: ${val} (${pct}%)`;
           }
+        }}
+      },
+      animation: { animateRotate:true, animateScale:true }
+    }
+  });
+}
 
-          const bg = [
-            makeGrad('#34d399','#15803d'),  // positive
-            makeGrad('#d1d5db','#6b7280'),  // neutral
-            makeGrad('#f87171','#b91c1c')   // negative
-          ];
-
-          // Destroy existing chart if any (avoid overlay when re-analyzing)
-          if(window.__pieChartRef){ window.__pieChartRef.destroy(); }
-
-          window.__pieChartRef = new Chart(ctx, {
-            type: 'doughnut',
-            plugins: [doughnutShadow],
-            data: {
-              labels: ['Positive','Neutral','Negative'],
-              datasets: [{
-                data: data,
-                backgroundColor: bg,
-                borderColor: 'rgba(255,255,255,0.12)',
-                borderWidth: 2,
-                hoverOffset: 10
-              }]
-            },
-            options: {
-              cutout: '58%',           // hole size (doughnut)
-              rotation: -0.6,          // slight tilt for 3D feel
-              responsive: true,
-              plugins: {
-                legend: { position: 'bottom', labels: { color: '#e5e7eb', padding: 16 } },
-                tooltip: { callbacks: {
-                  label: function(context){
-                    const total = data.reduce((a,b)=>a+b,0) || 1;
-                    const val = context.parsed || 0;
-                    const pct = ((val/total)*100).toFixed(1);
-                    return ` ${context.label}: ${val} (${pct}%)`;
-                  }
-                } }
-              },
-              animation: {
-                animateRotate: true,
-                animateScale: true
-              }
-            }
-          });
-        }
-
+       
         async function loadComments(){
           const r = await fetch('/comments');
           const js = await r.json();
@@ -551,9 +590,92 @@ def ui():
           });
         }
 
+        // ---- Shared palette so colors match ----
+const INTENT_COLORS = {
+  "AGREE": "#3B82F6",
+  "DISAGREE": "#EF4444",
+  "SUGGEST_CHANGE": "#22C55E",
+  "REQUEST_CLARIFICATION": "#F59E0B",
+  "CLAUSE_FEEDBACK": "#64748B"
+};
+
+// ---- Fill dropdown and draw clause pie from /metrics ----
+async function initClausePie(){
+  const r = await fetch('/metrics');
+  const js = await r.json();
+  const byClause = js.by_clause || {};
+
+  const select = document.getElementById('clauseSelect');
+  if(!select) return;
+
+  select.innerHTML = '';
+  Object.keys(byClause)
+    .filter(k => k && k.trim().length > 0)
+    .sort()
+    .forEach(k => {
+      const opt = document.createElement('option');
+      opt.value = k;
+      opt.textContent = k;
+      select.appendChild(opt);
+    });
+
+  select.onchange = () => {
+    const clauseData = byClause[select.value] || {};
+    drawClausePie(clauseData);
+  };
+
+  if(select.value){
+    drawClausePie(byClause[select.value]);
+  }
+}
+
+// ---- Draw the clause-specific intent pie ----
+function drawClausePie(clauseData){
+  if(!document.getElementById('clausePie')) return;
+  const labels = Object.keys(clauseData || {}).filter(k => k !== 'count');
+  const data = labels.map(k => clauseData[k] || 0);
+  const colors = labels.map(k => INTENT_COLORS[k] || "#94A3B8");
+
+  if(window.__clausePieRef){ window.__clausePieRef.destroy(); }
+
+  const ctx = document.getElementById('clausePie').getContext('2d');
+  window.__clausePieRef = new Chart(ctx, {
+    type: 'doughnut',
+    data: {
+      labels: labels,
+      datasets: [{
+        data: data,
+        backgroundColor: colors,
+        borderColor: 'rgba(255,255,255,0.12)',
+        borderWidth: 2,
+        hoverOffset: 10
+      }]
+    },
+    options: {
+      cutout: '58%',
+      rotation: -0.6,
+      responsive: true,
+      plugins: {
+        legend: { position: 'bottom', labels: { color: '#e5e7eb', padding: 16 } },
+        tooltip: { callbacks: {
+          label: function(context){
+            const total = data.reduce((a,b)=>a+b,0) || 1;
+            const val = context.parsed || 0;
+            const pct = ((val/total)*100).toFixed(1);
+            return ` ${context.label}: ${val} (${pct}%)`;
+          }
+        } }
+      }
+    }
+  });
+}
+
+
         // initial loads
         loadMetrics().catch(()=>{});
         loadComments().catch(()=>{});
+        initClausePie().catch(()=>{});   // NEW
+
 
         // ----- Clickable Word Cloud (overlay + filtering) -----
         (function(){
